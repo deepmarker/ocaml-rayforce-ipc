@@ -128,7 +128,8 @@ let send_sync ?(on_push = fun (_ : Value.t) -> ()) t v =
 let handshake t ~user ~password =
   Writer.write_bytes
     t.writer
-    (Bytes.of_char_list [ Char.of_int_exn Wire.wire_version; '\000' ]);
+    (Bytes.of_char_list
+       [ Char.of_int_exn Wire.wire_version; Char.of_int_exn Wire.cap_error_traces ]);
   let resp = Bytes.create 2 in
   Reader.really_read t.reader resp
   >>= function
@@ -144,7 +145,9 @@ let handshake t ~user ~password =
            version
            Wire.wire_version)
     else (
-      match Char.to_int (Bytes.get resp 1) with
+      (* The high nibble is the capabilities the server shares; a trace
+         record on an error says for itself that it is there. *)
+      match Char.to_int (Bytes.get resp 1) land Wire.auth_mask with
       | 0 -> return (Ok ())
       | 1 ->
         (match password with

@@ -20,6 +20,11 @@ module Peer : sig
       no credentials. *)
   val user : t -> string option
 
+  (** The client asked at the handshake for errors with their trace. Every
+      frame sent to it carries {!Value.Error}'s [trace]; to any other client
+      it is left out. *)
+  val error_traces : t -> bool
+
   (** Push a value to the client as an async frame, without waiting. Never
       raises for a client that has gone away; that shows as the connection
       closing. Interleaves with responses, which the client's [on_push]

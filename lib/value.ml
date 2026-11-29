@@ -37,7 +37,17 @@ type t =
   | Error of
       { code : string
       ; message : string
+      ; trace : trace_entry list
       }
+
+and trace_entry =
+  | Frame of
+      { file : string
+      ; line : int
+      ; col : int
+      }
+  | More of int
+  | Hidden of int
 
 and column =
   { name : Sym.t
@@ -51,6 +61,50 @@ let fail fmt = Printf.ksprintf (fun s -> raise (Protocol_error s)) fmt
 
 (* An error record's message is length-prefixed by one byte. *)
 let error_message_len message = Int.min (String.length message) 255
+
+(* ===== The trace record of an error =====
+
+   A server answering an error to a client that asked for them (handshake
+   capability 0x20) appends its frames after the message, and sets byte 7 of
+   the code field, zero otherwise, to [err_flag_trace]. Then:
+
+   {v
+     count(1)                  entries, 1 to trace_max
+     per entry: kind(1), then
+       kind 0, a frame:  file_len(2) file line(4) col(4)
+       kind 1, more:     n(4)    frames past the server's cap
+       kind 2, hidden:   n(4)    server frames a restricted server leaves out
+   v}
+
+   The writer keeps the first [trace_max] entries and cuts a file name at
+   [trace_file_max] bytes, as rayforce's does; the reader refuses a record
+   past either bound. Authority: src/store/serde.c in the rayforce tree. *)
+let err_flag_trace = 0x01
+let trace_max = 18
+let trace_file_max = 4096
+let trace_kind_frame = 0
+let trace_kind_more = 1
+let trace_kind_hidden = 2
+let u32_max = 0xffff_ffff
+let clamp_u32 n = Int.clamp_exn n ~min:0 ~max:u32_max
+let trace_file_len file = Int.min (String.length file) trace_file_max
+
+let trace_entry_size = function
+  | Frame { file; _ } -> 1 + 2 + trace_file_len file + 4 + 4
+  | More _ | Hidden _ -> 1 + 4
+;;
+
+(* The entries a writer sends: [] when there is no record to write. *)
+let written_trace ~traces trace = if traces then List.take trace trace_max else []
+
+let trace_size = function
+  | [] -> 0
+  | entries -> 1 + List.sum (module Int) entries ~f:trace_entry_size
+;;
+
+let error_size ~traces ~message ~trace =
+  1 + 8 + 1 + error_message_len message + trace_size (written_trace ~traces trace)
+;;
 
 let rec length = function
   | Bytes b -> Bigstring.length b
@@ -119,10 +173,10 @@ let sum_by a ~f =
 
 let sym_bytes a = sum_by a ~f:Sym.wire_len
 
-let rec size = function
+let rec size_gated ~traces = function
   | Null -> 1
-  | Atom_flags (_, v) -> size v
-  | Error { code = _; message } -> 1 + 8 + 1 + error_message_len message
+  | Atom_flags (_, v) -> size_gated ~traces v
+  | Error { code = _; message; trace } -> error_size ~traces ~message ~trace
   | Bool _ | Byte _ -> atom 1
   | Short _ -> atom 2
   | Guid _ -> atom 16
@@ -134,16 +188,21 @@ let rec size = function
   | Guids a -> vec (Array.length a * 16)
   | Strings a -> vec (sum_by a ~f:(fun s -> 8 + String.length s))
   | Col c -> vec (Column.wire_size c)
-  | List a -> vec (sum_by a ~f:size)
+  | List a -> vec (sum_by a ~f:(size_gated ~traces))
   | Table cols ->
     2
     + vec (sum_by cols ~f:(fun c -> Sym.wire_len c.name))
-    + vec (sum_by cols ~f:(fun c -> size c.data))
-  | Dict (k, v) -> 2 + size k + size v
+    + vec (sum_by cols ~f:(fun c -> size_gated ~traces c.data))
+  | Dict (k, v) -> 2 + size_gated ~traces k + size_gated ~traces v
   | Lambda (params, body, closure) ->
-    2 + size params + size body + Option.value_map closure ~default:0 ~f:size
+    2
+    + size_gated ~traces params
+    + size_gated ~traces body
+    + Option.value_map closure ~default:0 ~f:(size_gated ~traces)
   | Unary n | Binary n | Variadic n -> 1 + cstring n
 ;;
+
+let size ?(error_traces = true) t = size_gated ~traces:error_traces t
 
 (* ===== Encode ===== *)
 
@@ -179,13 +238,46 @@ let fill_syms ?attrs buf a =
   fill_each a ~f:(fill_sym buf)
 ;;
 
-let rec fill buf t =
+let fill_trace_entry buf = function
+  | Frame { file; line; col } ->
+    let len = trace_file_len file in
+    Iobuf.Fill.uint8_trunc buf trace_kind_frame;
+    Iobuf.Fill.uint16_le_trunc buf len;
+    Iobuf.Fill.stringo buf (String.prefix file len);
+    Iobuf.Fill.uint32_le_trunc buf (clamp_u32 line);
+    Iobuf.Fill.uint32_le_trunc buf (clamp_u32 col)
+  | More n ->
+    Iobuf.Fill.uint8_trunc buf trace_kind_more;
+    Iobuf.Fill.uint32_le_trunc buf (clamp_u32 n)
+  | Hidden n ->
+    Iobuf.Fill.uint8_trunc buf trace_kind_hidden;
+    Iobuf.Fill.uint32_le_trunc buf (clamp_u32 n)
+;;
+
+(* The code is 7 bytes of ASCII, NUL-padded, and a flags byte; the message
+   is one length byte and that many bytes, cut at 255 as rayforce cuts it;
+   then the trace record, when there is one to write. *)
+let fill_error buf ~code ~message ~trace ~traces =
+  let trace = written_trace ~traces trace in
+  fill_tag buf Tag.error;
+  Iobuf.Fill.tail_padded_fixed_string ~padding:'\000' ~len:7 buf (String.prefix code 7);
+  Iobuf.Fill.uint8_trunc buf (if List.is_empty trace then 0 else err_flag_trace);
+  let len = error_message_len message in
+  Iobuf.Fill.uint8_trunc buf len;
+  Iobuf.Fill.stringo buf (String.prefix message len);
+  if not (List.is_empty trace)
+  then (
+    Iobuf.Fill.uint8_trunc buf (List.length trace);
+    List.iter trace ~f:(fill_trace_entry buf))
+;;
+
+let rec fill_gated ~traces buf t =
   match t with
   | Null -> fill_tag buf Tag.null
   | Atom_flags (flags, v) ->
     if flags < 0 || flags > 255 then fail "invalid atom flags %d" flags;
-    let temp = Iobuf.create ~len:(size v) in
-    fill temp v;
+    let temp = Iobuf.create ~len:(size_gated ~traces v) in
+    fill_gated ~traces temp v;
     Iobuf.flip_lo temp;
     let tag = Iobuf.Consume.int8 temp in
     if tag >= 0 then fail "atom flags require an atom";
@@ -193,14 +285,7 @@ let rec fill buf t =
     let (_ : int) = Iobuf.Consume.uint8 temp in
     Iobuf.Fill.uint8_trunc buf flags;
     Iobuf.Fill.stringo buf (Iobuf.Consume.stringo temp ~len:(Iobuf.length temp))
-  | Error { code; message } ->
-    fill_tag buf Tag.error;
-    (* The code is 8 bytes of packed ASCII, NUL-padded; the message is one
-       length byte and that many bytes, cut at 255 as rayforce cuts it. *)
-    Iobuf.Fill.tail_padded_fixed_string ~padding:'\000' ~len:8 buf code;
-    let len = error_message_len message in
-    Iobuf.Fill.uint8_trunc buf len;
-    Iobuf.Fill.stringo buf (String.prefix message len)
+  | Error { code; message; trace } -> fill_error buf ~code ~message ~trace ~traces
   | Bool b ->
     fill_atom_head buf Tag.bool;
     Iobuf.Fill.uint8_trunc buf (Bool.to_int b)
@@ -263,24 +348,24 @@ let rec fill buf t =
     Column.fill buf c
   | List a ->
     fill_vec_head buf Tag.list (Array.length a);
-    fill_each a ~f:(fill buf)
+    fill_each a ~f:(fill_gated ~traces buf)
   | Table cols ->
     fill_tag buf Tag.table;
     Iobuf.Fill.uint8_trunc buf 0;
     fill_syms ~attrs:sym_w64 buf (Array.map cols ~f:(fun c -> c.name));
     fill_vec_head buf Tag.list (Array.length cols);
-    fill_each cols ~f:(fun c -> fill buf c.data)
+    fill_each cols ~f:(fun c -> fill_gated ~traces buf c.data)
   | Dict (k, v) ->
     fill_tag buf Tag.dict;
     Iobuf.Fill.uint8_trunc buf 0;
-    fill buf k;
-    fill buf v
+    fill_gated ~traces buf k;
+    fill_gated ~traces buf v
   | Lambda (params, body, closure) ->
     fill_tag buf Tag.lambda;
     Iobuf.Fill.uint8_trunc buf (if Option.is_some closure then 1 else 0);
-    fill buf params;
-    fill buf body;
-    Option.iter closure ~f:(fill buf)
+    fill_gated ~traces buf params;
+    fill_gated ~traces buf body;
+    Option.iter closure ~f:(fill_gated ~traces buf)
   | (Unary n | Binary n | Variadic n) as v ->
     fill_tag
       buf
@@ -291,6 +376,8 @@ let rec fill buf t =
     Iobuf.Fill.stringo buf n;
     Iobuf.Fill.uint8_trunc buf 0
 ;;
+
+let fill ?(error_traces = true) buf t = fill_gated ~traces:error_traces buf t
 
 (* ===== Decode ===== *)
 
@@ -355,16 +442,68 @@ let consume_flat buf ~tag ~len =
   Col (Column.consume (Iobuf.read_only buf) ~tag ~len ~consume_sym:consume_flat_sym)
 ;;
 
+(* Every count and length of a trace record is checked against its bounds
+   and the bytes left before anything is read, so a hostile record is a
+   [Protocol_error], never a read past the frame. *)
+let need buf n ~what =
+  if Iobuf.length buf < n
+  then fail "truncated trace %s: need %d bytes, %d left" what n (Iobuf.length buf)
+;;
+
+let consume_trace_entry buf =
+  need buf 1 ~what:"entry";
+  match Iobuf.Consume.uint8 buf with
+  | k when k = trace_kind_frame ->
+    need buf 2 ~what:"frame";
+    let len = Iobuf.Consume.uint16_le buf in
+    if len > trace_file_max
+    then fail "trace file name of %d bytes, at most %d" len trace_file_max;
+    need buf (len + 8) ~what:"frame";
+    let file = Iobuf.Consume.stringo buf ~len in
+    let line = Iobuf.Consume.uint32_le buf in
+    let col = Iobuf.Consume.uint32_le buf in
+    Frame { file; line; col }
+  | k when k = trace_kind_more ->
+    need buf 4 ~what:"marker";
+    More (Iobuf.Consume.uint32_le buf)
+  | k when k = trace_kind_hidden ->
+    need buf 4 ~what:"marker";
+    Hidden (Iobuf.Consume.uint32_le buf)
+  | k -> fail "unknown trace entry kind %d" k
+;;
+
+let consume_trace buf =
+  need buf 1 ~what:"record";
+  let n = Iobuf.Consume.uint8 buf in
+  if n = 0 || n > trace_max then fail "trace record of %d entries, at most %d" n trace_max;
+  (* Read in wire order, which [List.init] does not promise. *)
+  let rec entries acc k =
+    if k = 0 then List.rev acc else entries (consume_trace_entry buf :: acc) (k - 1)
+  in
+  entries [] n
+;;
+
+(* code(7) flags(1) msg_len(1) msg, then the trace record if flagged. *)
+let consume_error buf =
+  if Iobuf.length buf < 9
+  then fail "truncated error record: %d bytes left" (Iobuf.length buf);
+  let code = String.rstrip (Iobuf.Consume.stringo buf ~len:7) ~drop:(Char.equal '\000') in
+  let flags = Iobuf.Consume.uint8 buf in
+  if flags land lnot err_flag_trace <> 0 then fail "unknown error record flags %#x" flags;
+  let len = Iobuf.Consume.uint8 buf in
+  if Iobuf.length buf < len
+  then fail "truncated error message: need %d bytes, %d left" len (Iobuf.length buf);
+  let message = Iobuf.Consume.stringo buf ~len in
+  let trace = if flags land err_flag_trace <> 0 then consume_trace buf else [] in
+  Error { code; message; trace }
+;;
+
 let rec consume buf =
   let tag = Iobuf.Consume.int8 buf in
   if tag = Tag.null
   then Null
   else if tag = Tag.error
-  then (
-    let code = Iobuf.Consume.stringo buf ~len:8 in
-    let len = Iobuf.Consume.uint8 buf in
-    let message = Iobuf.Consume.stringo buf ~len in
-    Error { code = String.rstrip code ~drop:(Char.equal '\000'); message })
+  then consume_error buf
   else if tag < 0
   then consume_atom buf ~tag:(-tag)
   else consume_vec buf ~tag

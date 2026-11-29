@@ -48,10 +48,10 @@ let test_atoms () =
   check_same "timestamp" (Value.Timestamp 123L);
   check_same "sym" (sym "upd");
   check_same "string" (Value.String "(+ 1 2)");
-  check_same "error" (Value.Error { code = "domain"; message = "" });
+  check_same "error" (Value.Error { code = "domain"; message = ""; trace = [] });
   check_same
     "error with message"
-    (Value.Error { code = "type"; message = "expected i64, got sym" });
+    (Value.Error { code = "type"; message = "expected i64, got sym"; trace = [] });
   check_same "float32 bits" (Value.Float32 0x7fc01234l);
   check_same "time" (Value.Time 1234);
   check_same "guid" (Value.Guid "0123456789abcdef");
@@ -323,6 +323,94 @@ let narrow_columns () =
      Column.get_float32 c 0)
 ;;
 
+(* ===== Error traces ===== *)
+
+let frame file line col = Value.Frame { file; line; col }
+let traced trace = Value.Error { code = "domain"; message = "boom"; trace }
+
+let encode ?error_traces v =
+  let buf = Iobuf.create ~len:(Value.size ?error_traces v) in
+  Value.fill ?error_traces buf v;
+  Alcotest.(check int) "size is what fill wrote" 0 (Iobuf.length buf);
+  Iobuf.flip_lo buf;
+  Iobuf.to_string buf
+;;
+
+let decode s = Value.consume (Iobuf.of_string s)
+
+let test_trace_roundtrip () =
+  check_same "frames" (traced [ frame "/srv/app.rfl" 12 3; frame "repl" 1 1 ]);
+  check_same "markers" (traced [ Value.Hidden 2; frame "repl" 1 5; Value.More 40 ]);
+  check_same "nested in a list" (Value.List [| Value.Int 1L; traced [ frame "a" 1 2 ] |])
+;;
+
+(* A record laid out by hand from rayforce's src/store/serde.c, so the codec
+   is checked against the format, not against itself. *)
+let test_trace_bytes () =
+  let le16 n = String.init 2 ~f:(fun i -> Char.of_int_exn ((n lsr (8 * i)) land 0xff)) in
+  let le32 n = String.init 4 ~f:(fun i -> Char.of_int_exn ((n lsr (8 * i)) land 0xff)) in
+  let expected =
+    String.concat
+      [ "\x7f" (* RAY_ERROR *)
+      ; "domain\x00"
+      ; "\x01" (* RAY_SERDE_ERR_TRACE *)
+      ; "\x04boom"
+      ; "\x03" (* three entries *)
+      ; "\x02" ^ le32 1 (* hidden: 1 *)
+      ; "\x00" ^ le16 4 ^ "repl" ^ le32 7 ^ le32 9
+      ; "\x01" ^ le32 5 (* more: 5 *)
+      ]
+  in
+  let v = traced [ Value.Hidden 1; frame "repl" 7 9; Value.More 5 ] in
+  Alcotest.(check string) "record bytes" expected (encode v);
+  Alcotest.(check string)
+    "gate off: the record of an error with no frames"
+    (encode (traced []))
+    (encode ~error_traces:false v);
+  Alcotest.(check string)
+    "no frames: flag byte 0, nothing after the message"
+    "\x7fdomain\x00\x00\x04boom"
+    (encode (traced []))
+;;
+
+let test_trace_writer_bounds () =
+  let many = List.init 20 ~f:(fun i -> frame "f" i 0) in
+  (match roundtrip (traced many) with
+   | Value.Error { trace; _ } ->
+     Alcotest.(check int) "at most 18 entries" 18 (List.length trace)
+   | _ -> Alcotest.fail "not an error");
+  let long = String.make 5000 'x' in
+  match roundtrip (traced [ frame long 1 1 ]) with
+  | Value.Error { trace = [ Value.Frame { file; _ } ]; _ } ->
+    Alcotest.(check int) "file cut at 4096 bytes" 4096 (String.length file)
+  | _ -> Alcotest.fail "not a one-frame error"
+;;
+
+let refused name s =
+  match decode s with
+  | exception Value.Protocol_error _ -> ()
+  | v -> Alcotest.failf "%s: decoded %s" name (Sexp.to_string (Value.sexp_of_t v))
+;;
+
+let test_trace_refusals () =
+  let head = "\x7fdomain\x00" in
+  refused "unknown flag" (head ^ "\x02\x00");
+  refused "empty record" (head ^ "\x01\x00\x00");
+  refused
+    "19 entries"
+    (head
+     ^ "\x01\x00\x13"
+     ^ String.concat (List.init 19 ~f:(fun _ -> "\x01\x00\x00\x00\x00")));
+  refused "unknown kind" (head ^ "\x01\x00\x01\x03\x00\x00\x00\x00");
+  refused "file over 4096" (head ^ "\x01\x00\x01\x00\x01\x10" ^ String.make 4105 'x');
+  refused "message past the end" (head ^ "\x00\x05boo");
+  (* Every cut of a valid record is refused, never read past. *)
+  let whole = encode (traced [ Value.Hidden 1; frame "repl" 7 9; Value.More 5 ]) in
+  for len = 1 to String.length whole - 1 do
+    refused (sprintf "cut at %d" len) (String.prefix whole len)
+  done
+;;
+
 let () =
   Alcotest.run
     "rayforce-ipc"
@@ -333,6 +421,12 @@ let () =
         ; Alcotest.test_case "table accessors" `Quick test_table_accessors
         ; Alcotest.test_case "columns" `Quick test_columns
         ; Alcotest.test_case "narrow columns" `Quick narrow_columns
+        ] )
+    ; ( "error traces"
+      , [ Alcotest.test_case "round trip" `Quick test_trace_roundtrip
+        ; Alcotest.test_case "wire bytes" `Quick test_trace_bytes
+        ; Alcotest.test_case "writer bounds" `Quick test_trace_writer_bounds
+        ; Alcotest.test_case "decoder refusals" `Quick test_trace_refusals
         ] )
     ; ( "frames"
       , [ Alcotest.test_case "round trip" `Quick test_frame

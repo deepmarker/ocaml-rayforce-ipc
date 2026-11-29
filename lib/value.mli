@@ -50,7 +50,23 @@ type t =
   | Error of
       { code : string (** a rayforce error code, at most 7 ASCII bytes *)
       ; message : string (** the diagnostic text, at most 255 bytes; may be empty *)
+      ; trace : trace_entry list
+        (** Where a server raised it, innermost first; [[]] for an error with
+          no frames. A server sends them only to a client that asked at the
+          handshake (both {!Conn}s do), and only on a reply. A writer keeps
+          the first 18 entries and cuts a file name at 4096 bytes. *)
       }
+
+(** One entry of an error's trace, as rayforce's [try] hands it a handler
+    under [remote]. *)
+and trace_entry =
+  | Frame of
+      { file : string
+      ; line : int
+      ; col : int
+      }
+  | More of int (** frames past the server's cap of 16 *)
+  | Hidden of int (** server-side frames a restricted ([-U]) server leaves out *)
 
 and column =
   { name : Sym.t
@@ -64,11 +80,16 @@ exception Protocol_error of string
     through it. *)
 val fail : ('a, unit, string, 'b) format4 -> 'a
 
-(** Number of bytes {!fill} will write. *)
-val size : t -> int
+(** Number of bytes {!fill} will write, given the same [error_traces]. *)
+val size : ?error_traces:bool -> t -> int
 
-(** Write [t] at the iobuf's window, advancing past it. *)
-val fill : (read_write, Iobuf.seek) Iobuf.t -> t -> unit
+(** Write [t] at the iobuf's window, advancing past it.
+
+    [error_traces] (default [true]) says whether an {!Error} is written
+    with its trace. A server passes [false] to a client that did not ask
+    for traces at the handshake: such a client knows no flag in the code
+    field and would refuse the record. *)
+val fill : ?error_traces:bool -> (read_write, Iobuf.seek) Iobuf.t -> t -> unit
 
 (** Read one value, advancing past it. Raises {!Protocol_error} on anything
     malformed or on a type Rayforce does not serialize (such as an index). *)

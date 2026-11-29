@@ -178,6 +178,28 @@ let main port =
       check_eval conn "(sum (get (at last_upd 2) 'i))" (Value.Int 12_497_500L))
 ;;
 
+(* A raise inside a function on the server comes back with the server's
+   frames, innermost first: the [+] at column 10, then the call at column 1.
+   Raised outside any function, an error has none. *)
+let error_trace port =
+  let conn = Conn.connect ~timeout_ms:5000 "127.0.0.1" port in
+  Exn.protect
+    ~finally:(fun () -> Conn.close conn)
+    ~f:(fun () ->
+      let frame line col = Value.Frame { file = "repl"; line; col } in
+      (match eval conn "((fn [y] (+ y 'a)) 1)" with
+       | Value.Error { trace; _ } ->
+         Alcotest.(check string)
+           "frames"
+           (Sexp.to_string ([%sexp_of: Value.trace_entry list] [ frame 1 10; frame 1 1 ]))
+           (Sexp.to_string ([%sexp_of: Value.trace_entry list] trace))
+       | v -> Alcotest.failf "not an error: %s" (Sexp.to_string (Value.sexp_of_t v)));
+      match eval conn "(+ 1 'a)" with
+      | Value.Error { trace = []; _ } -> ()
+      | v ->
+        Alcotest.failf "want a frameless error: %s" (Sexp.to_string (Value.sexp_of_t v)))
+;;
+
 let () =
   let port =
     if Array.length (Sys.get_argv ()) > 1
@@ -187,6 +209,9 @@ let () =
   Alcotest.run
     ~argv:[| "test_live" |]
     "rayforce-ipc live"
-    [ "server", [ Alcotest.test_case "encode and read back" `Quick (fun () -> main port) ]
+    [ ( "server"
+      , [ Alcotest.test_case "encode and read back" `Quick (fun () -> main port)
+        ; Alcotest.test_case "error traces" `Quick (fun () -> error_trace port)
+        ] )
     ]
 ;;

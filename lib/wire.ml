@@ -34,14 +34,19 @@ let header_len = 16
 let max_payload = 256 * 1024 * 1024
 let flag_compressed = 0x01
 
+(* Handshake capabilities: the high nibble of the greeting's second byte. *)
+let cap_mask = 0xf0
+let cap_error_traces = 0x20
+let auth_mask = 0x0f
+
 (* 0 = little. A peer whose byte order differs rejects the frame rather than
    reading the columns backwards, which is the whole reason the field is
    there; we only ever write our own. *)
 let endian_le = 0
-let frame_size v = header_len + Value.size v
+let frame_size ?error_traces v = header_len + Value.size ?error_traces v
 
-let fill_frame buf ~msgtype v =
-  let payload_len = Value.size v in
+let fill_frame ?error_traces buf ~msgtype v =
+  let payload_len = Value.size ?error_traces v in
   if payload_len > max_payload
   then
     Value.fail
@@ -54,7 +59,7 @@ let fill_frame buf ~msgtype v =
   Iobuf.Fill.uint8_trunc buf endian_le;
   Iobuf.Fill.uint8_trunc buf (Msgtype.to_int msgtype);
   Iobuf.Fill.int64_le buf payload_len;
-  Value.fill buf v
+  Value.fill ?error_traces buf v
 ;;
 
 let consume_header buf =

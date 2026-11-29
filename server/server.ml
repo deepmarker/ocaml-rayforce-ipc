@@ -9,6 +9,8 @@ module Peer = struct
     ; reader : Reader.t
     ; writer : Writer.t
     ; mutable scratch : (read_write, Iobuf.seek) Iobuf.t
+    ; mutable error_traces : bool
+      (* the client asked for errors with their trace at the handshake *)
     }
 
   let scratch_len = 64 * 1024
@@ -18,11 +20,18 @@ module Peer = struct
   let scratch_keep = 4 * 1024 * 1024
 
   let create address reader writer =
-    { address; user = None; reader; writer; scratch = Iobuf.create ~len:scratch_len }
+    { address
+    ; user = None
+    ; reader
+    ; writer
+    ; scratch = Iobuf.create ~len:scratch_len
+    ; error_traces = false
+    }
   ;;
 
   let address t = t.address
   let user t = t.user
+  let error_traces t = t.error_traces
   let bytes_to_write t = Writer.bytes_to_write t.writer
   let is_closed t = Writer.is_closed t.writer || Reader.is_closed t.reader
 
@@ -55,8 +64,9 @@ module Peer = struct
   let send t ~msgtype v =
     if not (Writer.is_closed t.writer)
     then (
-      let buf = frame_buffer t ~len:(Wire.frame_size v) in
-      Wire.fill_frame buf ~msgtype v;
+      let error_traces = t.error_traces in
+      let buf = frame_buffer t ~len:(Wire.frame_size ~error_traces v) in
+      Wire.fill_frame ~error_traces buf ~msgtype v;
       Iobuf.flip_lo buf;
       Writer.write_bigstring
         t.writer
@@ -139,7 +149,23 @@ let check_credentials reader writer ~authenticate =
 
 type handshake =
   | Refused
-  | Accepted of string option
+  | Accepted of
+      { user : string option
+      ; error_traces : bool
+      }
+
+(* The capabilities this server has: errors with their trace. *)
+let our_caps = Wire.cap_error_traces
+
+let accept_with ~reader ~writer ~authenticate ~error_traces =
+  match authenticate with
+  | None -> return (Accepted { user = None; error_traces })
+  | Some authenticate ->
+    check_credentials reader writer ~authenticate
+    >>| (function
+     | None -> Refused
+     | Some user -> Accepted { user = Some user; error_traces })
+;;
 
 let handshake reader writer ~authenticate =
   let hello = Bytes.create 2 in
@@ -148,28 +174,27 @@ let handshake reader writer ~authenticate =
   | `Eof _ -> return Refused
   | `Ok ->
     (* Whatever version it spoke, we answer with ours: that is how a client
-       finds out why it was turned away. *)
+       finds out why it was turned away. The capabilities we answer are the
+       ones both sides have, so a client that asked for none sees the
+       second byte it always did. *)
+    let shared = Char.to_int (Bytes.get hello 1) land Wire.cap_mask land our_caps in
     let auth_required = Bool.to_int (Option.is_some authenticate) in
     Writer.write_bytes
       writer
       (Bytes.of_char_list
-         [ Char.of_int_exn Wire.wire_version; Char.of_int_exn auth_required ]);
+         [ Char.of_int_exn Wire.wire_version; Char.of_int_exn (auth_required lor shared) ]);
     if Char.to_int (Bytes.get hello 0) <> Wire.wire_version
     then return Refused
     else (
-      match authenticate with
-      | None -> return (Accepted None)
-      | Some authenticate ->
-        check_credentials reader writer ~authenticate
-        >>| (function
-         | None -> Refused
-         | Some user -> Accepted (Some user)))
+      let error_traces = shared land Wire.cap_error_traces <> 0 in
+      accept_with ~reader ~writer ~authenticate ~error_traces)
 ;;
 
 (* ===== Serving ===== *)
 
 let error_response ~what exn =
-  Value.Error { code = "error"; message = sprintf "%s: %s" what (Exn.to_string exn) }
+  Value.Error
+    { code = "error"; message = sprintf "%s: %s" what (Exn.to_string exn); trace = [] }
 ;;
 
 let run_sync ~on_sync peer v =
@@ -271,8 +296,9 @@ let serve_peer
   Clock_ns.with_timeout handshake_timeout (handshake reader writer ~authenticate)
   >>= function
   | `Timeout | `Result Refused -> Peer.close peer
-  | `Result (Accepted user) ->
+  | `Result (Accepted { user; error_traces }) ->
     peer.user <- user;
+    peer.error_traces <- error_traces;
     on_connect peer;
     serve_requests ~on_async ~on_sync peer
     >>= fun () ->

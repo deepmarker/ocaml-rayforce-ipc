@@ -37,9 +37,11 @@ error record (code, one length byte, message); a peer on version 3 is refused
 at the handshake, as the server itself refuses it. The authority is
 `src/store/serde.{h,c}` and `src/core/ipc.{h,c}` in the rayforce tree.
 
-- **Handshake** — the client sends `{4, 0}`; the server answers
-  `{version, auth_required}`, and if it asked for credentials, one length
-  byte plus `user:password\0` and a one-byte verdict.
+- **Handshake** — the client sends `{4, caps}`; the server answers
+  `{version, auth_required | shared_caps}` (auth in the low nibble, the
+  capabilities both sides have in the high one), and if it asked for
+  credentials, one length byte plus `user:password\0` and a one-byte
+  verdict. Both clients here ask for `0x20`, errors with their trace.
 - **Frame** — `prefix 0xcefadefa`, version, flags, endian, message type,
   and an `i64` payload length. The payload is native-endian, and a peer
   whose byte order differs refuses the frame rather than reading columns
@@ -47,6 +49,15 @@ at the handshake, as the server itself refuses it. The authority is
 - **Values** — a vector is `type, attrs, i64 length, payload`; an atom is
   `type, flags, value` with the type negated. A table is a symbol vector of
   column names followed by a list of columns.
+- **Errors** are `type, code(7), flags(1), msg_len(1), msg`. To a client
+  that asked for `0x20`, a server raising inside a function sets flag
+  `0x01` and appends its frames, innermost first: a count (at most 18), then
+  per entry a kind and `file_len(2) file line(4) col(4)` for a frame, or
+  `n(4)` for `{more: n}` (past the 16-frame cap) and `{hidden: n}` (a `-U`
+  server's own code). They decode into `Value.Error`'s `trace`, what
+  rayforce's `try` calls `remote`. The server here writes them only to a
+  client that asked; an older client gets the record byte for byte as
+  before. As of rayforce `ecd8bbd6d` (#1933); no wire-version bump.
 - **Symbols** are NUL-terminated strings on the wire. The id a server hands
   out indexes its own intern table, which is why `Sym` can keep its own and
   why two processes need no coordination to agree on a name.

@@ -81,7 +81,7 @@ let connect_with_timeout fd addr ~timeout_ms =
 let handshake t ~user ~password =
   let buf = Iobuf.create ~len:2 in
   Iobuf.Fill.uint8_trunc buf Wire.wire_version;
-  Iobuf.Fill.uint8_trunc buf 0;
+  Iobuf.Fill.uint8_trunc buf Wire.cap_error_traces;
   Iobuf.flip_lo buf;
   write_all t buf;
   let resp = read_exact t ~len:2 in
@@ -92,7 +92,10 @@ let handshake t ~user ~password =
       "server speaks wire version %d, this client speaks %d"
       version
       Wire.wire_version;
-  match Iobuf.Consume.uint8 resp with
+  (* The high nibble is the capabilities the server shares; a trace record
+     on an error says for itself that it is there, so nothing here needs
+     to know whether the server agreed. *)
+  match Iobuf.Consume.uint8 resp land Wire.auth_mask with
   | 0 -> ()
   | 1 ->
     let password =
