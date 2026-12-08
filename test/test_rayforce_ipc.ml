@@ -411,6 +411,35 @@ let test_trace_refusals () =
   done
 ;;
 
+let test_value_inspection () =
+  let sym name = Value.Sym (Sym.intern name) in
+  let keys = Value.List [| Value.Atom_flags (32, sym "a"); sym "b"; sym "a" |] in
+  let values = Value.timestamps [| 10L; 20L; 30L |] in
+  let payload = Value.Dict (keys, values) in
+  (match Value.symbol_dict_find payload "a" with
+   | Some (Value.Timestamp ns) -> Alcotest.(check int64) "first match" 10L ns
+   | _ -> Alcotest.fail "expected a timestamp atom");
+  let malformed = Value.Dict (keys, Value.ints [| 1L |]) in
+  let null_key = Value.List [| sym "a"; sym "b"; Value.Atom_flags (1, sym "c") |] in
+  Alcotest.(check bool)
+    "reject ragged dictionaries and null keys"
+    true
+    (Option.is_none (Value.symbol_dict_find malformed "a")
+     && Option.is_none (Value.symbol_dict_find (Value.Dict (null_key, values)) "a"));
+  let flags = Value.Atom_flags (32, Value.Atom_flags (1, Value.Int 42L)) in
+  Alcotest.(check bool)
+    "explicit null differs from a sentinel payload"
+    true
+    (Value.is_explicit_null flags && not (Value.is_explicit_null (Value.Float Float.nan)));
+  (match Value.unflag flags with
+   | Value.Int n -> Alcotest.(check int64) "unflagged payload" 42L n
+   | _ -> Alcotest.fail "expected an integer atom");
+  let col = Column.timestamp () in
+  match Value.as_column ~tag:Tag.timestamp (Value.Col col) with
+  | Some got -> Alcotest.(check bool) "reuse the buffer" true (phys_equal col got)
+  | None -> Alcotest.fail "expected a timestamp column"
+;;
+
 let codec_ok = function
   | Ok x -> x
   | Error err -> Alcotest.fail (Codec.error_to_string err)
@@ -524,6 +553,7 @@ let () =
         ; Alcotest.test_case "table accessors" `Quick test_table_accessors
         ; Alcotest.test_case "columns" `Quick test_columns
         ; Alcotest.test_case "narrow columns" `Quick narrow_columns
+        ; Alcotest.test_case "value inspection" `Quick test_value_inspection
         ] )
     ; ( "codecs"
       , [ Alcotest.test_case "listing dictionary" `Quick test_codec_dict

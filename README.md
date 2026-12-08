@@ -188,6 +188,17 @@ An echo is the worst case, as it also pays to encode what it decoded. Multi-mega
 bulk transfers stay 2x or more behind the C server even with the setting;
 fixing that means reusing column buffers across frames, which is not done.
 
+## Inspecting dynamic payloads
+
+Use `Value.symbol_dict` to build a symbol-keyed dictionary and
+`Value.symbol_dict_find` to read a field directly from a dictionary.
+The lookup accepts mixed lists and homogeneous vectors and materializes
+only the selected value. For a table, `Value.column` selects a named
+column and `Value.as_column` checks its tag and returns its existing
+buffer. `Value.is_explicit_null` checks the wire null marker and atom flag.
+An application can use `Value.unflag` to inspect the atom payload and
+apply its own rules for sentinels.
+
 ## Typed application payloads
 
 `Codec` describes how an OCaml value maps to a Rayforce `Value.t`. The

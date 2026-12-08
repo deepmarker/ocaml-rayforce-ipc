@@ -49,24 +49,13 @@ let map t ~decode ~encode =
 
 let value = { decode = Result.return; encode = Result.return }
 
-let rec is_null = function
-  | Value.Null -> true
-  | Atom_flags (flags, v) -> flags land 1 <> 0 || is_null v
-  | _ -> false
-;;
-
-let rec unwrap = function
-  | Value.Atom_flags (_, v) -> unwrap v
-  | v -> v
-;;
-
 let atom name project inject =
   { decode =
       (fun v ->
-        if is_null v
+        if Value.is_explicit_null v
         then error ("expected " ^ name ^ ", got null")
         else (
-          match project (unwrap v) with
+          match project (Value.unflag v) with
           | Some x -> Ok x
           | None -> error ("expected " ^ name)))
   ; encode = (fun x -> Ok (inject x))
@@ -130,7 +119,7 @@ let timestamp =
 let nullable ?(is_sentinel = fun _ -> false) ?(null = Value.Null) t =
   { decode =
       (fun v ->
-        if is_null v || is_sentinel (unwrap v)
+        if Value.is_explicit_null v || is_sentinel (Value.unflag v)
         then Ok None
         else Result.map (t.decode v) ~f:Option.some)
   ; encode =
@@ -177,9 +166,10 @@ let column name tag =
     if Column.tag c = tag then Ok c else error ("expected " ^ name ^ " vector")
   in
   { decode =
-      (function
-        | Value.Col c -> check c
-        | _ -> error ("expected " ^ name ^ " vector"))
+      (fun v ->
+        match Value.as_column ~tag v with
+        | Some c -> Ok c
+        | None -> error ("expected " ^ name ^ " vector"))
   ; encode = (fun c -> Result.map (check c) ~f:(fun c -> Value.Col c))
   }
 ;;
@@ -280,11 +270,7 @@ let dict fields =
            | None -> Ok entries
            | Some name -> at (Field name) (error "unknown field"))
        | _ -> error "expected dictionary")
-    ~write:(fun entries ->
-      let keys =
-        Value.syms (Array.of_list_map entries ~f:(fun (name, _) -> Sym.intern name))
-      in
-      Ok (Value.Dict (keys, Value.List (Array.of_list_map entries ~f:snd))))
+    ~write:(fun entries -> Ok (Value.symbol_dict entries))
 ;;
 
 let check_columns entries =

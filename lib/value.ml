@@ -151,6 +151,106 @@ let table cols =
   Table cols
 ;;
 
+let rec unflag = function
+  | Atom_flags (_, v) -> unflag v
+  | v -> v
+;;
+
+let rec is_explicit_null = function
+  | Null -> true
+  | Atom_flags (flags, v) -> flags land 1 <> 0 || is_explicit_null v
+  | _ -> false
+;;
+
+let as_column ~tag = function
+  | Col col when Column.tag col = tag -> Some col
+  | _ -> None
+;;
+
+let column_cell col =
+  let tag = Column.tag col in
+  if tag = Tag.sym
+  then Some (fun i -> Sym (Column.get_sym col i))
+  else if tag = Tag.i64
+  then Some (fun i -> Int (Column.get_int64 col i))
+  else if tag = Tag.f64
+  then Some (fun i -> Float (Column.get_float col i))
+  else if tag = Tag.bool
+  then Some (fun i -> Bool (Column.get_bool col i))
+  else if tag = Tag.timestamp
+  then Some (fun i -> Timestamp (Column.get_int64 col i))
+  else if tag = Tag.timespan
+  then Some (fun i -> Timespan (Column.get_int64 col i))
+  else if tag = Tag.i16
+  then Some (fun i -> Short (Column.get_int16 col i))
+  else if tag = Tag.i32
+  then Some (fun i -> Int32 (Column.get_int32 col i))
+  else if tag = Tag.date
+  then Some (fun i -> Date (Column.get_int32 col i))
+  else if tag = Tag.time
+  then Some (fun i -> Time (Column.get_int32 col i))
+  else if tag = Tag.f32
+  then Some (fun i -> Float32 (Column.get_float32_bits col i))
+  else None
+;;
+
+let sequence_cell = function
+  | List a -> Some (Array.get a)
+  | Strings a -> Some (fun i -> String a.(i))
+  | Guids a -> Some (fun i -> Guid a.(i))
+  | Bytes b -> Some (fun i -> Byte (Char.to_int (Bigstring.get b i)))
+  | Col col -> column_cell col
+  | _ -> None
+;;
+
+let symbol_atom v =
+  if is_explicit_null v
+  then None
+  else (
+    match unflag v with
+    | Sym s -> Some s
+    | _ -> None)
+;;
+
+let symbol_dict_find v name =
+  let open Option.Let_syntax in
+  let find keys values =
+    let count = length keys in
+    if count <> length values
+    then None
+    else (
+      let%bind get = sequence_cell values in
+      let matches key = String.equal (Sym.to_string key) name in
+      let rec find_vector col i =
+        if i = count
+        then None
+        else if matches (Column.get_sym col i)
+        then Some i
+        else find_vector col (i + 1)
+      in
+      let rec find_list items i first =
+        if i = count
+        then first
+        else (
+          match symbol_atom items.(i) with
+          | None -> None
+          | Some key ->
+            let first = if Option.is_none first && matches key then Some i else first in
+            find_list items (i + 1) first)
+      in
+      let%map i =
+        match keys with
+        | Col col when Column.tag col = Tag.sym -> find_vector col 0
+        | List items -> find_list items 0 None
+        | _ -> None
+      in
+      get i)
+  in
+  match v with
+  | Dict (keys, values) -> find keys values
+  | _ -> None
+;;
+
 (* ===== Size ===== *)
 
 (* An atom is type(1) + flags(1) + value; a vector type(1) + attrs(1) +
@@ -630,4 +730,9 @@ let times a = of_array (Column.time ~capacity:(capacity a) ()) a ~add:Column.add
 
 let float32s a =
   of_array (Column.f32 ~capacity:(capacity a) ()) a ~add:Column.add_float32_bits
+;;
+
+let symbol_dict entries =
+  let keys = syms (Array.of_list_map entries ~f:(fun (name, _) -> Sym.intern name)) in
+  Dict (keys, List (Array.of_list_map entries ~f:snd))
 ;;

@@ -104,6 +104,25 @@ val nrows : t -> int
 val ncols : t -> int
 val column : t -> string -> t option
 
+(** Strip atom flag wrappers while preserving the underlying payload. *)
+val unflag : t -> t
+
+(** Whether the value is [Null] or has the typed-null flag. Sentinel
+    payloads such as NaN are left to the caller. *)
+val is_explicit_null : t -> bool
+
+(** Return the original column if its vector tag matches. *)
+val as_column : tag:int -> t -> Column.t option
+
+(** Build a symbol vector of keys and a mixed list of values, in input order. *)
+val symbol_dict : (string * t) list -> t
+
+(** Lookup the first matching symbol key. Keys may be a symbol vector or a
+    list of non-null symbol atoms. Values may be any vector or a mixed list.
+    Returns [None] for an incompatible shape or mismatched lengths. Only
+    the selected value is materialized. *)
+val symbol_dict_find : t -> string -> t option
+
 (** {2 Vector literals}
 
     Each builds a {!Col} of the type's own width from an array, which is how
