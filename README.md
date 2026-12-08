@@ -23,6 +23,7 @@ Rayforce_ipc.Conn.send_async conn (List [| Sym (Sym.intern "upd"); Sym (Sym.inte
 |---|---|
 | `Sym` | Local intern table. A symbol travels as a string, so an id is ours alone — it exists so a column holds one int per row. |
 | `Value` | The value model, sized and filled straight into an `Iobuf`. A numeric, bool or symbol vector is a `Col`: a flat `Bigstring` at the type's own width, outside the OCaml heap. |
+| `Codec` | Bidirectional descriptions of typed application payloads over `Value.t`. |
 | `Wire` | The 16-byte frame header, and the delta+RLE decoder for a compressed frame. |
 | `Conn` | A blocking client: connect, handshake, `send_async`, `send_sync`. |
 | `Rayforce_ipc_async.Conn` | The same, on the Async scheduler (package `rayforce-ipc-async`). A send hands the frame to the writer and returns, so a slow server backs up in a buffer rather than stalling the caller; and it satisfies `Persistent_connection_kernel.Closable`. |
@@ -186,3 +187,30 @@ Gc.tune ~custom_major_ratio:1000 ()
 An echo is the worst case, as it also pays to encode what it decoded. Multi-megabyte
 bulk transfers stay 2x or more behind the C server even with the setting;
 fixing that means reusing column buffers across frames, which is not done.
+
+## Typed application payloads
+
+`Codec` describes how an OCaml value maps to a Rayforce `Value.t`. The
+same description can encode an outgoing payload and decode an incoming one.
+
+```ocaml
+open Rayforce_ipc
+
+let listing =
+  let open Codec in
+  let symbol = map sym ~decode:Sym.to_string ~encode:Sym.intern in
+  dict (both (field "venue" symbol) (field "symbol" symbol))
+
+let encode_listing ~venue ~symbol = Codec.encode listing (venue, symbol)
+let decode_listing value = Codec.decode listing value
+```
+
+Use `Codec.error_to_string` to report the field or list index where a
+payload fails validation. Use `nullable` for explicitly nullable values
+and supply a sentinel predicate where the application uses one. Required
+fields report an error when absent.
+
+For a table, combine named column codecs with `Codec.table`. The
+typed vector codecs validate the tag and return the original `Column.t`
+buffer. Table codecs check column lengths and accept additional columns
+when reading.

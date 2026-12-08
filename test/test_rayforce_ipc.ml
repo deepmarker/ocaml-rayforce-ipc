@@ -411,6 +411,75 @@ let test_trace_refusals () =
   done
 ;;
 
+let codec_ok = function
+  | Ok x -> x
+  | Error err -> Alcotest.fail (Codec.error_to_string err)
+;;
+
+let check_codec_error expected = function
+  | Ok _ -> Alcotest.fail "expected a codec error"
+  | Error err -> Alcotest.(check string) "error path" expected (Codec.error_to_string err)
+;;
+
+let test_codec_dict () =
+  let open Codec in
+  let symbol = map sym ~decode:Sym.to_string ~encode:Sym.intern in
+  let codec = dict (both (field "venue" symbol) (field "symbol" symbol)) in
+  let listing = "XNAS", "AAPL" in
+  let payload = codec_ok (Codec.encode codec listing) in
+  Alcotest.(check (pair string string))
+    "wire round trip"
+    listing
+    (codec_ok (Codec.decode codec (roundtrip payload)));
+  let keys = Value.syms [| Sym.intern "venue"; Sym.intern "symbol" |] in
+  let values = Value.syms [| Sym.intern "XNAS"; Sym.intern "AAPL" |] in
+  Alcotest.(check (pair string string))
+    "homogeneous values"
+    listing
+    (codec_ok (Codec.decode codec (Value.Dict (keys, values))));
+  let bad = Value.List [| Value.Sym (Sym.intern "XNAS"); Value.String "AAPL" |] in
+  check_codec_error
+    "$[\"symbol\"]: expected symbol"
+    (Codec.decode codec (Value.Dict (keys, bad)));
+  let duplicate = Value.syms [| Sym.intern "venue"; Sym.intern "venue" |] in
+  check_codec_error
+    "$[\"venue\"]: duplicate field"
+    (Codec.decode codec (Value.Dict (duplicate, values)))
+;;
+
+let test_codec_table () =
+  let open Codec in
+  let close =
+    accept_list f64_column (nullable f64) ~convert:(fun cells ->
+      let col = Column.f64 ~capacity:(Array.length cells) () in
+      Array.iter cells ~f:(fun cell ->
+        Column.add_float col (Option.value cell ~default:Float.nan));
+      col)
+  in
+  let codec = table (both (field "ts" timestamp_column) (field "close" close)) in
+  let ts = Column.timestamp () in
+  Column.add_int64 ts 0L;
+  let prices = Column.f64 () in
+  Column.add_float prices 10.;
+  let payload = codec_ok (Codec.encode codec (ts, prices)) in
+  let ts', prices' = codec_ok (Codec.decode codec payload) in
+  Alcotest.(check bool)
+    "reuse buffers"
+    true
+    (phys_equal ts ts' && phys_equal prices prices');
+  let with_close v = Value.table [ "ts", Value.Col ts; "close", Value.List [| v |] ] in
+  let _, with_null =
+    codec_ok (Codec.decode codec (with_close (Value.Atom_flags (1, Value.Float 1.))))
+  in
+  Alcotest.(check bool) "typed null" true (Float.is_nan (Column.get_float with_null 0));
+  check_codec_error
+    "$[\"close\"][0]: expected f64"
+    (Codec.decode codec (with_close (Value.String "bad")));
+  check_codec_error
+    "$[\"close\"]: expected 1 rows, got 0"
+    (Codec.encode codec (ts, Column.f64 ()))
+;;
+
 let () =
   Alcotest.run
     "rayforce-ipc"
@@ -421,6 +490,10 @@ let () =
         ; Alcotest.test_case "table accessors" `Quick test_table_accessors
         ; Alcotest.test_case "columns" `Quick test_columns
         ; Alcotest.test_case "narrow columns" `Quick narrow_columns
+        ] )
+    ; ( "codecs"
+      , [ Alcotest.test_case "listing dictionary" `Quick test_codec_dict
+        ; Alcotest.test_case "closes table" `Quick test_codec_table
         ] )
     ; ( "error traces"
       , [ Alcotest.test_case "round trip" `Quick test_trace_roundtrip
