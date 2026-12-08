@@ -214,3 +214,22 @@ For a table, combine named column codecs with `Codec.table`. The
 typed vector codecs validate the tag and return the original `Column.t`
 buffer. Table codecs check column lengths and accept additional columns
 when reading.
+
+Use `Codec.Row.table` when the OCaml representation is a list of records.
+Each field declares its wire column, a record getter for encoding and a
+binding for the record constructor when decoding.
+
+```ocaml
+type trade = { ts : int64; price : float }
+
+let trades =
+  let open Rayforce_ipc.Codec.Row in
+  table
+    (let+ ts = field "ts" timestamp ~get:(fun row -> row.ts)
+     and+ price = field "price" f64 ~get:(fun row -> row.price) in
+     { ts; price })
+```
+
+Encoding builds native columns in one pass over the rows and writes the
+declared column types for an empty list. Use `Row.accept_list` to accept a
+mixed-list column with an explicit replacement for null cells.

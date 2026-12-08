@@ -480,6 +480,40 @@ let test_codec_table () =
     (Codec.encode codec (ts, Column.f64 ()))
 ;;
 
+type price_row =
+  { ts : int64
+  ; price : float
+  }
+
+let test_codec_rows () =
+  let codec =
+    let open Codec.Row in
+    table
+      (let+ ts = field "ts" timestamp ~get:(fun row -> row.ts)
+       and+ price =
+         field "price" (accept_list f64 ~null:0.) ~get:(fun row -> row.price)
+       in
+       { ts; price })
+  in
+  let check_rows expected payload =
+    let pairs = List.map ~f:(fun r -> r.ts, r.price) in
+    let rows = codec_ok (Codec.decode codec payload) in
+    Alcotest.(check (list (pair int64 (float 0.)))) "rows" (pairs expected) (pairs rows)
+  in
+  let rows = [ { ts = 2L; price = 3. }; { ts = 5L; price = 7. } ] in
+  check_rows rows (roundtrip (codec_ok (Codec.encode codec rows)));
+  let empty = roundtrip (codec_ok (Codec.encode codec [])) in
+  check_rows [] empty;
+  Alcotest.(check int) "empty table has both columns" 2 (Value.ncols empty);
+  let mixed value =
+    Value.table [ "ts", Value.timestamps [| 2L |]; "price", Value.List [| value |] ]
+  in
+  check_rows [ { ts = 2L; price = 0. } ] (mixed Value.Null);
+  check_codec_error
+    "$[\"price\"][0]: expected f64"
+    (Codec.decode codec (mixed (Value.String "bad")))
+;;
+
 let () =
   Alcotest.run
     "rayforce-ipc"
@@ -494,6 +528,7 @@ let () =
     ; ( "codecs"
       , [ Alcotest.test_case "listing dictionary" `Quick test_codec_dict
         ; Alcotest.test_case "closes table" `Quick test_codec_table
+        ; Alcotest.test_case "row table" `Quick test_codec_rows
         ] )
     ; ( "error traces"
       , [ Alcotest.test_case "round trip" `Quick test_trace_roundtrip

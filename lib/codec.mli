@@ -50,3 +50,29 @@ val dict : 'a fields -> 'a t
 (** All declared columns are required. Extra columns are accepted when
     decoding. Both directions check for duplicate names and ragged columns. *)
 val table : 'a fields -> 'a t
+
+(** Describe a columnar table as an OCaml list of records. *)
+module Row : sig
+  type 'a column
+  type ('row, 'a) fields
+
+  val sym : Sym.t column
+  val timestamp : int64 column
+  val f64 : float column
+  val map_cell : 'a column -> decode:('a -> 'b) -> encode:('b -> 'a) -> 'b column
+
+  (** Also read mixed lists, replacing explicit nulls with [null]. The
+      encoder writes a native vector. *)
+  val accept_list : 'a column -> null:'a -> 'a column
+
+  (** [get] projects a cell from an outgoing row. Use [let+] and [and+]
+      to construct incoming rows from their cells. *)
+  val field : string -> 'a column -> get:('row -> 'a) -> ('row, 'a) fields
+
+  val ( let+ ) : ('row, 'a) fields -> ('a -> 'b) -> ('row, 'b) fields
+  val ( and+ ) : ('row, 'a) fields -> ('row, 'b) fields -> ('row, 'a * 'b) fields
+
+  (** The table has the declared native column types even for an empty list.
+      Decoding uses the same table validation as {!table}. *)
+  val table : ('row, 'row) fields -> 'row list t
+end

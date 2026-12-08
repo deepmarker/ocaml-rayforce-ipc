@@ -320,3 +320,136 @@ let table fields =
       let%map () = check_columns entries in
       Value.table entries)
 ;;
+
+module Row = struct
+  type 'a column =
+    { vector : Column.t t
+    ; atom : 'a t
+    ; create : ?capacity:int -> unit -> Column.t
+    ; append : Column.t -> 'a -> unit
+    ; cell : Column.t -> int -> 'a
+    }
+
+  type 'row writer =
+    { append_row : 'row -> unit
+    ; finish : unit -> (string * Value.t) list mapping
+    }
+
+  type ('row, 'a) fields =
+    { names : string list
+    ; read_row : Value.t String.Map.t -> (int -> 'a) mapping
+    ; writer : int -> 'row writer
+    }
+
+  let sym =
+    { vector = sym_column
+    ; atom = sym
+    ; create = Column.sym
+    ; append = Column.add_sym
+    ; cell = Column.get_sym
+    }
+  ;;
+
+  let timestamp =
+    { vector = timestamp_column
+    ; atom = timestamp
+    ; create = Column.timestamp
+    ; append = Column.add_int64
+    ; cell = Column.get_int64
+    }
+  ;;
+
+  let f64 =
+    { vector = f64_column
+    ; atom = f64
+    ; create = Column.f64
+    ; append = Column.add_float
+    ; cell = Column.get_float
+    }
+  ;;
+
+  let map_cell c ~decode ~encode =
+    { vector = c.vector
+    ; atom = map c.atom ~decode ~encode
+    ; create = c.create
+    ; append = (fun col x -> c.append col (encode x))
+    ; cell = (fun col i -> decode (c.cell col i))
+    }
+  ;;
+
+  let accept_list c ~null =
+    let vector =
+      accept_list c.vector (nullable c.atom) ~convert:(fun cells ->
+        let column = c.create ~capacity:(Array.length cells) () in
+        Array.iter cells ~f:(fun cell ->
+          c.append column (Option.value cell ~default:null));
+        column)
+    in
+    { c with vector }
+  ;;
+
+  let field name c ~get =
+    let column_field = field name c.vector in
+    { names = column_field.names
+    ; read_row = (fun entries -> Result.map (column_field.read entries) ~f:c.cell)
+    ; writer =
+        (fun capacity ->
+          let column = c.create ~capacity () in
+          { append_row = (fun row -> c.append column (get row))
+          ; finish = (fun () -> column_field.write column)
+          })
+    }
+  ;;
+
+  let ( let+ ) fields construct =
+    { fields with
+      read_row =
+        (fun entries ->
+          Result.map (fields.read_row entries) ~f:(fun read i -> construct (read i)))
+    }
+  ;;
+
+  let ( and+ ) a b =
+    let open Result.Let_syntax in
+    { names = a.names @ b.names
+    ; read_row =
+        (fun entries ->
+          let%bind read_a = a.read_row entries in
+          let%map read_b = b.read_row entries in
+          fun i -> read_a i, read_b i)
+    ; writer =
+        (fun capacity ->
+          let wa = a.writer capacity in
+          let wb = b.writer capacity in
+          { append_row =
+              (fun row ->
+                wa.append_row row;
+                wb.append_row row)
+          ; finish =
+              (fun () ->
+                let%bind xs = wa.finish () in
+                let%map ys = wb.finish () in
+                xs @ ys)
+          })
+    }
+  ;;
+
+  let table fields =
+    table
+      { names = fields.names
+      ; read =
+          (fun entries ->
+            Result.map (fields.read_row entries) ~f:(fun read ->
+              let nrows =
+                Map.min_elt entries
+                |> Option.value_map ~default:0 ~f:(fun (_, v) -> Value.length v)
+              in
+              List.init nrows ~f:read))
+      ; write =
+          (fun rows ->
+            let writer = fields.writer (List.length rows) in
+            List.iter rows ~f:writer.append_row;
+            writer.finish ())
+      }
+  ;;
+end
